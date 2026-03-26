@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>Key Rotating AES-GCM Tool</title>
+  <style>
+    body { font-family: Arial; max-width: 900px; margin: 40px auto; }
+    textarea, input, select { width: 100%; margin-bottom: 10px; padding: 8px; }
+    button { padding: 8px 12px; margin-right: 10px; }
+    .box { border: 1px solid #ccc; padding: 15px; margin-bottom: 20px; }
+  </style>
+</head>
+<body>
+
+<h2>Key Rotating AES-GCM Tool</h2>
+
+<div class="box">
+  <h3>Add Key</h3>
+  <input id="key_id" placeholder="Key ID (e.g. v1)" />
+  <input id="key_value" placeholder="Key (32 chars) [ENCRYPTION_KEY]" />
+  <button onclick="addKey()">Add Key</button>
+
+  <label>Active Key</label>
+  <select id="active_key"></select>
+
+  <button onclick="removeKey()">Remove Selected Key</button>
+</div>
+
+<div class="box">
+  <h3>Encrypt</h3>
+  <textarea id="plaintext" placeholder="Plaintext"></textarea>
+  <button onclick="encrypt()">Encrypt</button>
+</div>
+
+<div class="box">
+  <h3>Decrypt</h3>
+  <textarea id="ciphertext" placeholder="Ciphertext (base64)"></textarea>
+  <button onclick="decrypt()">Decrypt</button>
+</div>
+
+<div class="box">
+  <h3>Inspector</h3>
+  <button onclick="inspect()">Parse Metadata</button>
+  <textarea id="inspect_output"></textarea>
+</div>
+
+<div class="box">
+  <h3>Output</h3>
+  <textarea id="output"></textarea>
+</div>
+
+<script>
+    const NONCE_LENGTH = 12;
+    const STORAGE_KEY = "keyring_store";
+    
+    let keyRing = {}; // id -> CryptoKey
+    
+    /* ---------------- STORAGE ---------------- */
+    
+    function saveKeys(rawKeys) {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(rawKeys));
+    }
+    
+    function loadRawKeys() {
+      const data = localStorage.getItem(STORAGE_KEY);
+      return data ? JSON.parse(data) : {};
+    }
+    
+    async function loadKeysToMemory() {
+      const rawKeys = loadRawKeys();
+      keyRing = {};
+    
+      const select = document.getElementById("active_key");
+      select.innerHTML = "";
+    
+      for (const id in rawKeys) {
+        const key = await importKey(rawKeys[id]);
+        keyRing[id] = key;
+    
+        const option = document.createElement("option");
+        option.value = id;
+        option.text = id;
+        select.add(option);
+      }
+    }
+    
+    /* ---------------- UTILS ---------------- */
+    
+    function strToBytes(str) {
+      return new TextEncoder().encode(str);
+    }
+    
+    function bytesToStr(bytes) {
+      return new TextDecoder().decode(bytes);
+    }
+    
+    function toBase64(bytes) {
+      return btoa(String.fromCharCode(...bytes));
+    }
+    
+    function fromBase64(base64) {
+      return Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+    }
+    
+    async function importKey(raw) {
+      const bytes = strToBytes(raw);
+      if (bytes.length !== 32) throw new Error("Key must be 32 bytes");
+    
+      return crypto.subtle.importKey(
+        "raw",
+        bytes,
+        "AES-GCM",
+        false,
+        ["encrypt", "decrypt"]
+      );
+    }
+    
+    /* ---------------- KEY MGMT ---------------- */
+    
+    async function addKey() {
+      const id = document.getElementById("key_id").value;
+      const value = document.getElementById("key_value").value;
+    
+      if (!id || !value) return alert("Missing key_id or key");
+    
+      const rawKeys = loadRawKeys();
+      rawKeys[id] = value;
+    
+      saveKeys(rawKeys);
+      await loadKeysToMemory();
+    }
+    
+    async function removeKey() {
+      const select = document.getElementById("active_key");
+      const id = select.value;
+    
+      if (!id) return;
+    
+      const rawKeys = loadRawKeys();
+      delete rawKeys[id];
+    
+      saveKeys(rawKeys);
+      await loadKeysToMemory();
+    
+      document.getElementById("output").value = "Removed key: " + id;
+    }
+    
+    /* ---------------- ENCRYPT ---------------- */
+    
+    async function encrypt() {
+      try {
+        const keyId = document.getElementById("active_key").value;
+        const plaintext = document.getElementById("plaintext").value;
+    
+        const key = keyRing[keyId];
+        if (!key) throw new Error("Key not found");
+    
+        const nonce = crypto.getRandomValues(new Uint8Array(NONCE_LENGTH));
+    
+        const encrypted = await crypto.subtle.encrypt(
+          { name: "AES-GCM", iv: nonce },
+          key,
+          strToBytes(plaintext)
+        );
+    
+        const combined = new Uint8Array(nonce.length + encrypted.byteLength);
+        combined.set(nonce);
+        combined.set(new Uint8Array(encrypted), nonce.length);
+    
+        const innerBase64 = toBase64(combined);
+    
+        const metadata = {
+          key_id: keyId,
+          data: innerBase64
+        };
+    
+        const finalBase64 = btoa(JSON.stringify(metadata));
+    
+        document.getElementById("ciphertext").value = finalBase64;
+        document.getElementById("output").value = "Encrypted with key: " + keyId;
+      } catch (e) {
+        document.getElementById("output").value = e.message;
+      }
+    }
+    
+    /* ---------------- DECRYPT ---------------- */
+    
+    async function decrypt() {
+      try {
+        const input = document.getElementById("ciphertext").value;
+    
+        const metadata = JSON.parse(atob(input));
+        const keyId = metadata.key_id;
+        const inner = metadata.data;
+    
+        if (!keyId || !inner) throw new Error("Invalid format");
+    
+        const key = keyRing[keyId];
+        if (!key) throw new Error("Missing key for key_id: " + keyId);
+    
+        const combined = fromBase64(inner);
+    
+        const nonce = combined.slice(0, NONCE_LENGTH);
+        const ciphertext = combined.slice(NONCE_LENGTH);
+    
+        const decrypted = await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: nonce },
+          key,
+          ciphertext
+        );
+    
+        document.getElementById("output").value = bytesToStr(new Uint8Array(decrypted));
+      } catch (e) {
+        document.getElementById("output").value = "Decrypt failed: " + e.message;
+      }
+    }
+    
+    /* ---------------- INSPECT ---------------- */
+    
+    function inspect() {
+      try {
+        const input = document.getElementById("ciphertext").value;
+        const metadata = JSON.parse(atob(input));
+    
+        document.getElementById("inspect_output").value =
+          JSON.stringify(metadata, null, 2);
+      } catch (e) {
+        document.getElementById("inspect_output").value = "Invalid format";
+      }
+    }
+    
+    /* ---------------- INIT ---------------- */
+    
+    window.onload = async () => {
+      await loadKeysToMemory();
+    };
+    </script>
+
+
+</body>
+</html>
